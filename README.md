@@ -34,12 +34,17 @@ model.
 
 ## Field results
 
-First field run (2026-12-20): 9 real tasks across 3 repositories
-(bug fixes, race condition, security-adjacent validation, one
-investigation), **9/9 eventually delivered**, 7/9 first-try, one false
-`VERIFIED` caught by human audit and fixed in the supervisor rules,
-repair loop rescued 1 task, total model cost on the order of $0.03
-with a lightweight model. Fixes were merged upstream after review.
+Field run (2026-12-20): 23 real tasks across 3 repositories (bug
+fixes, race conditions, security-adjacent validation, an SSE ordering
+fix, a sync module, one investigation), **23/23 eventually delivered**
+and merged upstream after review. In the first 9, 7/9 passed first-try
+and one false `VERIFIED` was caught by human audit and fixed in the
+supervisor rules; later batches exposed two false-downgrade rules
+(nested `package.json` wiring, self-reported unfinished with complete
+machine evidence), both refined with regression self-checks. Model
+cost stayed on the order of cents per batch with a lightweight model.
+The experience layer's first paired A/B (n=2) was inconclusive, so it
+remains off by default.
 
 ## Usage
 
