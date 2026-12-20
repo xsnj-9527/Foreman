@@ -1,0 +1,39 @@
+{
+  "project": "example",
+  "mode": "preset",
+  "executor": "opencode",
+  "models": {
+    "default": "ember",
+    "long_task_backup": "helium",
+    "auto_switch": false
+  },
+  "check_commands": [
+    {
+      "name": "tests",
+      "cmd": [
+        "npm",
+        "test"
+      ],
+      "timeout_s": 300
+    }
+  ],
+  "protected_paths": [],
+  "allowed_prefixes": [
+    "src/"
+  ],
+  "allowed_files": [
+    "package.json"
+  ],
+  "allowed_new_test_prefix": "scripts/test-",
+  "budget": {
+    "max_repairs": 2,
+    "max_tokens_in": 600000,
+    "max_tool_calls": 80,
+    "max_turns": 25,
+    "max_wall_s": 900,
+    "explore_steps": 12,
+    "checkpoint_steps": 5,
+    "repair_steps": 4
+  },
+  "feedback": "check_name_and_summary_only"
+}
