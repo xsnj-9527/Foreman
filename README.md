@@ -84,6 +84,33 @@ One JSON preset per project in `contracts/<repo-name>.json`:
 steps, wall clock). Presets run automatically; only new checks,
 protected-path changes, or out-of-scope writes need a human.
 
+## Experience layer (opt-in, off by default)
+
+Lessons from past runs can be kept in a human-approved "wrong-answer
+notebook" and injected at the top of the task prompt with
+`--experience`. Rules, deliberately restrained:
+
+- No global auto-accumulation, no agent edits to its own prompt or to
+  the notebook. Experience goes into regression tests first, then the
+  notebook; every write is human-approved.
+- Hard cap 30 entries per file; each entry is trigger ->
+  practice/ban + evidence (task/commit) + date. Keep the injected
+  text short (~1500 chars) so the model actually reads it.
+- Layout: `experience/foreman-experience.md` (general) plus an
+  optional per-project file, wired via the contract's `experience`
+  field (`{"general": ..., "project": ...}`, paths relative to the
+  repo root). See `examples/experience.example.md`.
+- Off by default. Only enable it after a paired A/B check — same new
+  tasks with experience on vs off, comparing first-try success, tool
+  rounds, human interventions, and cost. No clear win, delete it.
+  Each run records `experience: {enabled, files, chars}` in
+  `result.json` so the comparison is auditable.
+
+```bash
+python3 -m foreman.run_task --repo /path/to/repo --experience \
+  --task "Fix ..."
+```
+
 ## Design notes
 
 - Executor-agnostic supervisor: swap the executor adapter, keep the

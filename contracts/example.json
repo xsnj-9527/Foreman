@@ -35,5 +35,9 @@
     "checkpoint_steps": 5,
     "repair_steps": 4
   },
-  "feedback": "check_name_and_summary_only"
+  "feedback": "check_name_and_summary_only",
+  "experience": {
+    "general": "experience/foreman-experience.md",
+    "project": "experience/example.md"
+  }
 }

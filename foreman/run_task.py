@@ -342,6 +342,42 @@ def decide_zero_change(final_text, investigate=False, checks_failed=(),
         return "BLOCKED", "no-change-reported"
     return "FAILED", "exploration-no-change"
 
+# ---- 经验层（P5 克制版）----
+# 错题本默认关：--experience 开启才把通用经验 + 项目片段注入 prompt
+# 开头。经验文件人工审批写入（上限 30 条/文件），agent 不许改；
+# 是否保留由开/关配对对照（A/B）决定，未验证前不建议默认开。
+# 路径约定：契约 experience 字段 {general, project}，相对 ROOT；
+# 缺字段时回退 experience/foreman-experience.md +
+# experience/<project>.md（存在才加载，缺失记入 meta 不报错）。
+def build_experience_block(contract, root, enabled):
+    """返回 (注入文本, meta)。enabled=False 时文本为空、meta 记关。
+    只读文件、不改任何状态，供自检模拟。"""
+    meta = {"enabled": bool(enabled), "files": [], "chars": 0}
+    if not enabled:
+        return "", meta
+    exp = contract.get("experience") or {}
+    rels = [exp.get("general") or "experience/foreman-experience.md",
+            exp.get("project") or os.path.join(
+                "experience", (contract.get("project") or "") + ".md")]
+    parts, missing = [], []
+    for rel in rels:
+        path = rel if os.path.isabs(rel) else os.path.join(root, rel)
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                parts.append(f.read().strip())
+            meta["files"].append(rel)
+        else:
+            missing.append(rel)
+    if missing:
+        meta["missing"] = missing
+    if not parts:
+        return "", meta
+    block = ("Lessons from previous supervised tasks (apply them; "
+             "they do not override the task or its checks):\n\n"
+             + "\n\n".join(parts))
+    meta["chars"] = len(block)
+    return block, meta
+
 
 def selfcheck():
     """设坑自检（不调用模型）：假绿灯校验 + P4 两缺口 + 旧行为不回归。"""
@@ -482,6 +518,30 @@ def selfcheck():
     check("investigation-checks-failed",
           decide_zero_change(report, investigate=True,
                              checks_failed=("schedules-qa",))[0], "FAILED")
+    # 经验层：默认关不注入；开则通用+项目按序注入并记 meta
+    with tempfile.TemporaryDirectory() as td:
+        os.makedirs(os.path.join(td, "experience"))
+        open(os.path.join(td, "experience/foreman-experience.md"),
+             "w").write("GENERAL")
+        open(os.path.join(td, "experience/demo.md"), "w").write("PROJECT")
+        exp_contract = {
+            "project": "demo",
+            "experience": {"general": "experience/foreman-experience.md",
+                           "project": "experience/demo.md"}}
+        block, meta = build_experience_block(exp_contract, td, False)
+        check("experience-off", (block, meta),
+              ("", {"enabled": False, "files": [], "chars": 0}))
+        block, meta = build_experience_block(exp_contract, td, True)
+        check("experience-on-order",
+              block.index("GENERAL") < block.index("PROJECT"), True)
+        check("experience-on-meta",
+              (meta["enabled"], meta["files"], meta["chars"] == len(block)),
+              (True, ["experience/foreman-experience.md",
+                      "experience/demo.md"], True))
+        block, meta = build_experience_block({"project": "nope"}, td, True)
+        check("experience-missing-tolerated",
+              (meta["files"], len(meta.get("missing", []))),
+              (["experience/foreman-experience.md"], 1))
     print("selfcheck:", "ALL OK" if ok else "FAILURES")
     return 0 if ok else 1
 
@@ -506,6 +566,9 @@ def main(argv):
     ap.add_argument("--investigate", action="store_true",
                     help="调查模式：零改动+检查全过+报告含证据签 "
                          "VERIFIED(investigation)，无证据降 NEEDS_REVIEW")
+    ap.add_argument("--experience", action="store_true",
+                    help="注入错题本经验（通用+项目片段）到 prompt 开头；"
+                         "默认关，A/B 验证后才建议开")
     ap.add_argument("--record", action="store_true",
                     help="append one row to usage-record.md")
     ap.add_argument("--selfcheck", action="store_true")
@@ -573,6 +636,15 @@ def main(argv):
                   "with existing checks or cannot be done, stop and report "
                   "instead of forcing it."
                   "\n\nTask: " + args.task)
+    exp_block, exp_meta = build_experience_block(
+        contract, ROOT, args.experience)
+    if exp_block:
+        prompt = exp_block + "\n\n" + prompt
+        print("经验层：已注入 %s（%d 字）"
+              % (exp_meta["files"], exp_meta["chars"]), flush=True)
+    elif args.experience:
+        print("经验层：开启但无可加载文件（missing=%s）"
+              % exp_meta.get("missing"), flush=True)
     segments, repairs, continuations, fingerprints = [], 0, 0, []
     seg = p3.run_segment(work, args.model, prompt,
                          budget.get("explore_steps", 12), None,
@@ -701,6 +773,7 @@ def main(argv):
         "terminal": terminal, "reason": reason, "repairs": repairs,
         "continuations": continuations,
         "investigate": bool(args.investigate),
+        "experience": exp_meta,
         "steps": sum(s["steps"] for s in segments),
         "tokens_in_uncached": tin,
         "cache_read": sum(s["cache_read"] for s in segments),
