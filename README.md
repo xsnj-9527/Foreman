@@ -15,15 +15,22 @@ supervisor signs the terminal state.
 | State | Meaning |
 |---|---|
 | `VERIFIED` | Pre-registered checks pass, diff in scope |
-| `NEEDS_REVIEW` | Changes exist but machine evidence is insufficient (no checks, baseline already red, new tests not wired into the test command, self-reported unfinished) |
+| `NEEDS_REVIEW` | Changes exist but machine evidence is insufficient (no checks, baseline already red, new tests not wired into any test command, self-reported unfinished without substantive source changes) |
 | `FAILED` | Checks failed and repair/budget exhausted, or protected files touched |
 | `BLOCKED` | Zero changes with a reported conflict/blocker (correct stop) |
 | `VERIFIED (investigation:…)` | Investigation mode: zero changes, checks pass, report carries checkable evidence |
 
-False-green guards: a new test file that no check command actually runs
-does not count; a run that exhausts its step budget while reporting
-itself unfinished cannot be signed `VERIFIED`; baseline-red checks are
-not blamed on the model.
+False-green guards: a new test file that no check command or
+`package.json` script (root or nested, e.g. `engine/package.json`,
+paths resolved relative to that file) actually runs does not count —
+echo mentions and scripts pointing at nonexistent files are fake wiring
+and rejected. A run that exhausts its step budget while reporting
+itself unfinished cannot be signed `VERIFIED` on words alone; but when
+checks pass, new tests are wired, and the diff carries substantive
+source changes, machine evidence outranks the self-report and the run
+is signed `VERIFIED` with a `self-report-mismatch` note. Test-only
+diffs are still downgraded. Baseline-red checks are not blamed on the
+model.
 
 ## Field results
 

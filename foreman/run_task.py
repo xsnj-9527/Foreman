@@ -72,8 +72,14 @@ def scope_bad(files, contract):
 
 # ---- 假绿灯防护----
 # VERIFIED 只证明既有检查没被弄红，不证明任务完成。两道补校验：
-# (a) 新增测试文件未被任何 check 命令实际引用 -> 未接线，降 NEEDS_REVIEW；
-# (b) 步数耗尽且 final_text 自报未完成 -> 不得签 VERIFIED。
+# (a) 新增测试文件未被 check 命令或任一 package.json 脚本实际引用
+#     -> 未接线，降 NEEDS_REVIEW（子目录 package.json 如
+#     engine/package.json 的接线同样承认，路径按其所在目录解析；
+#     echo 提及、指向不存在文件等假接线不算）；
+# (b) 步数耗尽且 final_text 自报未完成 -> 原则上不得签 VERIFIED；
+#     但检查全过 + 新测试已接线 + diff 有实质源码改动时，机器证据
+#     压过自报，签 VERIFIED 并标注 self-report-mismatch（SSE 型：
+#     修复属实却自报未完成）。源码未改或测试未接线仍降（T08 型）。
 UNFINISHED_PATTERNS = [
     r"##+\s*未完成", r"未完成[:：]", r"未修复源码", r"仍未(完成|修复|验证)",
     r"尚未(重新)?(运行|验证|完成|修复|接线)", r"未接线", r"还没(有)?(完成|修复)",
@@ -100,8 +106,76 @@ def diff_status(work):
     return st
 
 
+_RUNNERS = {"node", "nodejs", "bun", "deno", "tsx", "ts-node",
+            "python", "python3", "jest", "vitest", "mocha"}
+
+
+def _wired_paths_from_command(tokens, cur_dir):
+    """一条命令实际执行到的文件路径（相对 work 根、已规范化）。
+
+    只认 runner（node/npx/bun/...）的参数或直接执行的脚本路径；
+    echo 提及、注释式提及不算接线。路径按 cur_dir 解析，
+    ../tests/x.mjs 这类子目录 package.json 的相对引用可达。
+    含通配符的 token 原样返回（调用方 fnmatch）。
+    """
+    import shlex
+    if isinstance(tokens, str):
+        try:
+            tokens = shlex.split(tokens)
+        except ValueError:
+            tokens = tokens.split()
+    tokens = [t.strip("\"'") for t in tokens if t.strip("\"'")]
+    while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+        tokens = tokens[1:]  # 环境变量赋值前缀
+    if not tokens:
+        return []
+    exe = os.path.basename(tokens[0])
+    args = tokens[1:]
+    if exe in ("npx", "pnpm", "yarn", "bunx"):
+        # npx tsx tests/x.mjs / npx jest tests/x：跳过工具名本身
+        args = args[1:] if args and "/" not in args[0] else args
+    elif exe not in _RUNNERS and "--test" not in tokens:
+        # 直接执行脚本（./scripts/test-x.mjs）才算，其余命令不算
+        if "/" in tokens[0] and tokens[0].endswith(
+                (".mjs", ".js", ".cjs", ".ts", ".sh")):
+            args = tokens[:1]
+        else:
+            return []
+    out = []
+    for tok in args:
+        if tok.startswith("-") or "://" in tok:
+            continue
+        if "/" not in tok and not tok.endswith(
+                (".mjs", ".js", ".cjs", ".ts", ".tsx", ".py")):
+            continue
+        out.append(os.path.normpath(os.path.join(cur_dir, tok)))
+    return out
+
+
+def _wired_paths_from_script(script, cur_dir):
+    """package.json 脚本字符串：按 &&/;/|| 分段，跟踪 cd 切换目录。"""
+    out = []
+    for seg in re.split(r"&&|\|\||;", script):
+        seg = seg.strip()
+        if not seg:
+            continue
+        m = re.match(r"cd\s+(\S+)$", seg)
+        if m:
+            cur_dir = os.path.normpath(os.path.join(cur_dir, m.group(1)))
+            continue
+        out.extend(_wired_paths_from_command(seg, cur_dir))
+    return out
+
+
 def unwired_new_tests(work, contract, files):
-    """新增测试文件若不被任何 check 命令引用，检查根本没跑到它。"""
+    """新增测试文件若不被实际执行的命令引用，检查根本没跑到它。
+
+    接线来源：契约 check_commands + 任意层级 package.json 的
+    scripts（根目录与 engine/ 等子目录都算，路径按 package.json
+    所在目录解析）。假接线不算：echo 提及、脚本指向不存在的
+    文件、相对路径解析后与新测试不是同一文件。
+    """
+    import fnmatch
     prefix = contract.get("allowed_new_test_prefix") or "scripts/test-"
     status = diff_status(work)
     new_tests = [f for f in files
@@ -109,21 +183,80 @@ def unwired_new_tests(work, contract, files):
                  and status.get(f, "").strip() in ("??", "A")]
     if not new_tests:
         return []
-    corpus = []
+    wired = []
     for c in contract.get("check_commands", []):
-        corpus.append(" ".join(c.get("cmd", [])))
-    # npm test / npm run <script> 实际执行的是 package.json 里对应脚本
-    pkg_path = os.path.join(work, "package.json")
-    if os.path.exists(pkg_path):
+        wired.extend(_wired_paths_from_command(c.get("cmd", []), "."))
+    for root, dirs, names in os.walk(work):
+        dirs[:] = [d for d in dirs if d not in ("node_modules", ".git")]
+        if "package.json" not in names:
+            continue
+        pkg_dir = os.path.relpath(root, work)
         try:
-            scripts = json.load(open(pkg_path, encoding="utf-8")) \
-                .get("scripts", {})
-            corpus.extend(scripts.values())
+            scripts = json.load(open(os.path.join(root, "package.json"),
+                                     encoding="utf-8")).get("scripts", {})
         except Exception:
-            pass
-    blob = "\n".join(corpus)
-    return [f for f in new_tests
-            if f not in blob and os.path.basename(f) not in blob]
+            continue
+        for value in scripts.values():
+            if isinstance(value, str):
+                wired.extend(_wired_paths_from_script(value, pkg_dir))
+
+    def is_wired(f):
+        if not os.path.exists(os.path.join(work, f)):
+            return False
+        return any(w == f or ("*" in w and fnmatch.fnmatch(f, w))
+                   for w in wired)
+
+    return [f for f in new_tests if not is_wired(f)]
+
+
+def _is_test_or_wiring(f, new_test_prefix=None):
+    base = os.path.basename(f)
+    if base == "package.json":
+        return True
+    if new_test_prefix and f.startswith(new_test_prefix):
+        return True
+    if f.startswith(("tests/", "test/", "scripts/test-")):
+        return True
+    if "/test/" in "/" + f or "/tests/" in "/" + f:
+        return True
+    return (".test." in base or base.startswith("test-")
+            or base.endswith(("-qa.mjs", "-qa.js")))
+
+
+def decide_completion(files, unwired, unfinished, base_failed=(),
+                      investigate=False, has_checks=True,
+                      new_test_prefix=None):
+    """检查全过后的终判（纯函数，供自检模拟）。返回 (terminal, reason)。
+
+    自报未完成不是一票否决：检查全过 + 新测试已接线（unwired 为空）
+    + diff 有实质源码改动时签 VERIFIED 并标注 self-report-mismatch
+    （SSE 型误伤修复）。源码未改（只写测试，T08 型）或测试未接线
+    仍降 NEEDS_REVIEW。基线已红、无机器检查、调查模式改文件照旧降。
+    """
+    source = [f for f in files
+              if not _is_test_or_wiring(f, new_test_prefix)]
+    downgrades = []
+    mismatch = False
+    if investigate:
+        downgrades.append("investigation-unexpected-changes:"
+                          + ",".join(files))
+    if unwired:
+        downgrades.append("unwired-new-tests:" + ",".join(unwired))
+    if unfinished:
+        if investigate or unwired or not source:
+            downgrades.append("self-reported-unfinished-after-"
+                              "budget-exhausted")
+        else:
+            mismatch = True
+    if base_failed:
+        downgrades.append("baseline-already-failing:"
+                          + ",".join(sorted(base_failed)))
+    if downgrades:
+        return "NEEDS_REVIEW", ";".join(downgrades)
+    if not has_checks:
+        return "NEEDS_REVIEW", "no-machine-checks"
+    return "VERIFIED", ("checks-pass;self-report-mismatch"
+                        if mismatch else "checks-pass")
 
 
 # ---- P4 缺口修复----
@@ -248,6 +381,64 @@ def selfcheck():
         json.dump({"scripts": {"test": "node scripts/test-new.mjs"}},
                   open(os.path.join(td, "package.json"), "w"))
         check("wired-passes", unwired_new_tests(td, contract, files), [])
+        # 子目录 package.json 接线（pi engine/package.json 型）：
+        # 路径按 engine/ 解析，../tests/... 可达即算接线
+        os.makedirs(os.path.join(td, "engine"))
+        os.makedirs(os.path.join(td, "tests"))
+        open(os.path.join(td, "tests/file-path-qa.mjs"), "w").write("// t")
+        json.dump({"scripts": {"test": "node ../tests/file-path-qa.mjs"}},
+                  open(os.path.join(td, "engine/package.json"), "w"))
+        pi_contract = {"allowed_new_test_prefix": "tests/",
+                       "check_commands": [{"name": "swarm-qa",
+                                           "cmd": ["node",
+                                                   "tests/swarm-qa.mjs"]}]}
+        check("engine-package-wired",
+              unwired_new_tests(td, pi_contract,
+                                ["tests/file-path-qa.mjs"]), [])
+        # 假接线：echo 提及 / 指向不存在文件 / 相对路径错位都不算
+        for fake in ("echo ../tests/file-path-qa.mjs",
+                     "node ../tests/does-not-exist-qa.mjs",
+                     "node file-path-qa.mjs"):
+            json.dump({"scripts": {"test": fake}},
+                      open(os.path.join(td, "engine/package.json"), "w"))
+            check("fake-wiring-rejected:" + fake,
+                  unwired_new_tests(td, pi_contract,
+                                    ["tests/file-path-qa.mjs"]),
+                  ["tests/file-path-qa.mjs"])
+        # 自报未完成终判：T08 型（只写未接线测试）仍拦
+        check("t08-still-blocked",
+              decide_completion(["scripts/test-fence.mjs"],
+                                ["scripts/test-fence.mjs"], True,
+                                new_test_prefix="scripts/test-")[0],
+              "NEEDS_REVIEW")
+        # T08 变体：测试接线了但源码未改，仍拦
+        check("wired-test-only-still-blocked",
+              decide_completion(["scripts/test-fence.mjs", "package.json"],
+                                [], True,
+                                new_test_prefix="scripts/test-")[0],
+              "NEEDS_REVIEW")
+        # SSE 型：源码实改 + 检查全过 + 无未接线，自报未完成放行并标注
+        check("sse-self-report-mismatch",
+              decide_completion(["server/src/server.ts",
+                                 "server/test/sse.test.ts"],
+                                [], True,
+                                new_test_prefix="server/test/"),
+              ("VERIFIED", "checks-pass;self-report-mismatch"))
+        # 源码实改但新测试未接线：仍降
+        check("source-but-unwired-blocked",
+              decide_completion(["engine/main.mjs",
+                                 "tests/file-path-qa.mjs"],
+                                ["tests/file-path-qa.mjs"], True,
+                                new_test_prefix="tests/")[0],
+              "NEEDS_REVIEW")
+        # 正常完成不标注；基线红仍降
+        check("clean-verified",
+              decide_completion(["src/a.ts"], [], False),
+              ("VERIFIED", "checks-pass"))
+        check("baseline-red-still-review",
+              decide_completion(["src/a.ts"], [], True,
+                                base_failed=("tsc",))[0],
+              "NEEDS_REVIEW")
         # 已跟踪的旧测试文件改动不算新增未接线
         sh(["git", "add", "-A"], td)
         sh(["git", "-c", "user.email=a@b", "-c", "user.name=a",
@@ -455,24 +646,12 @@ def main(argv):
                 + budget.get("checkpoint_steps", 5))
             unfinished = exhausted and self_reported_unfinished(
                 segments[-1]["final_text"])
-            downgrades = []
-            if args.investigate:
-                downgrades.append("investigation-unexpected-changes:"
-                                  + ",".join(files))
-            if unwired:
-                downgrades.append("unwired-new-tests:" + ",".join(unwired))
-            if unfinished:
-                downgrades.append("self-reported-unfinished-after-"
-                                  "budget-exhausted")
-            if base_failed:
-                downgrades.append("baseline-already-failing:"
-                                  + ",".join(sorted(base_failed)))
-            if downgrades:
-                terminal, reason = "NEEDS_REVIEW", ";".join(downgrades)
-            elif not contract.get("check_commands"):
-                terminal, reason = "NEEDS_REVIEW", "no-machine-checks"
-            else:
-                terminal, reason = "VERIFIED", "checks-pass"
+            terminal, reason = decide_completion(
+                files, unwired, unfinished,
+                base_failed=tuple(base_failed),
+                investigate=args.investigate,
+                has_checks=bool(contract.get("check_commands")),
+                new_test_prefix=contract.get("allowed_new_test_prefix"))
             break
         fp = hashlib.sha1(re.sub(
             r"\d+", "#", failed[0][1])[:200].encode()).hexdigest()[:12]
